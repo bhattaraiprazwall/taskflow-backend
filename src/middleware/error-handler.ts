@@ -1,5 +1,6 @@
 import type { Request, Response, NextFunction } from "express";
 import { env } from "../config/env.js";
+import { Prisma } from "../generated/prisma/client.js";
 
 export class HttpError extends Error {
   constructor(
@@ -10,6 +11,15 @@ export class HttpError extends Error {
     super(message);
     this.name = "HttpError";
   }
+}
+
+function isPrismaError(err: unknown): boolean {
+  return (
+    err instanceof Prisma.PrismaClientKnownRequestError ||
+    err instanceof Prisma.PrismaClientUnknownRequestError ||
+    err instanceof Prisma.PrismaClientInitializationError ||
+    err instanceof Prisma.PrismaClientValidationError
+  );
 }
 
 export function errorHandler(
@@ -26,10 +36,14 @@ export function errorHandler(
       : 500;
 
   const isProduction = env.NODE_ENV === "production";
+  const maskMessage =
+    statusCode === 500 && (isProduction || isPrismaError(err));
 
   res.status(statusCode).json({
     success: false,
-    message: isProduction && statusCode === 500 ? "Internal server error" : (err.message || "An unexpected error occurred"),
+    message: maskMessage
+      ? "Internal server error"
+      : err.message || "An unexpected error occurred",
     ...("errors" in err && err.errors ? { errors: err.errors } : {}),
     ...(isProduction ? {} : { stack: err.stack }),
   });

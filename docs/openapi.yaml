@@ -1,0 +1,1174 @@
+openapi: 3.1.0
+info:
+  title: TaskFlow Backend API
+  version: 1.0.0
+  description: |
+    REST API contract for the TaskFlow personal task management backend.
+
+    ## Authentication & Token Transport
+    - **Access Tokens**: JWT (`HS256`, issuer `taskflow-api`, audience `taskflow-app`, default TTL `900` seconds via `ACCESS_TOKEN_TTL_SECONDS`). Sent via `Authorization: Bearer <accessToken>`.
+    - **Refresh Tokens**: 256-bit opaque hex tokens (default TTL `30` days via `REFRESH_TOKEN_TTL_DAYS`), stored as SHA-256 hashes in PostgreSQL and transported exclusively in JSON request/response bodies (no cookies).
+    - **Refresh Rotation**: `POST /api/v1/auth/refresh` atomically revokes the presented refresh token and issues a new pair (`accessToken`, `refreshToken`). Reusing a rotated, expired, or logged-out refresh token returns `401`.
+    - **Email Verification & Password Reset**: Both workflows issue 256-bit opaque tokens stored as SHA-256 hashes. Unverified accounts are currently permitted to log in.
+
+    ## Rate Limiting
+    IP-based sliding-window rate limiting (`15`-minute window, bounded in-memory per process) is enforced on:
+    - `POST /api/v1/auth/register`: `10` requests / `15` min
+    - `POST /api/v1/auth/login`: `10` requests / `15` min
+    - `POST /api/v1/auth/reset-password`: `10` requests / `15` min
+    - `POST /api/v1/auth/resend-verification`: `5` requests / `15` min (plus `300`s account cooldown)
+    - `POST /api/v1/auth/forgot-password`: `5` requests / `15` min
+    - `POST /api/v1/auth/refresh` & `POST /api/v1/auth/logout`: `20` requests / `15` min (shared)
+    - `POST /api/v1/auth/verify-email`: `20` requests / `15` min
+servers:
+  - url: http://localhost:3000
+    description: Local development server
+
+tags:
+  - name: Health
+    description: Service and database health checks
+  - name: Authentication
+    description: Registration, login, token refresh, logout, and current user profile
+  - name: Email Verification
+    description: Email verification confirmation, submission, and resend flows
+  - name: Password Reset
+    description: Forgot-password email dispatch and atomic password reset
+  - name: Tasks
+    description: User-scoped task CRUD, search, filtering, sorting, and pagination
+  - name: Dashboard
+    description: Aggregated task statistics for the authenticated user
+
+paths:
+  /api/v1/health:
+    get:
+      tags: [Health]
+      operationId: getHealth
+      summary: Service health check
+      description: Verifies that the Express API server is running.
+      security: []
+      responses:
+        "200":
+          description: Service is running
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, message]
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  message:
+                    type: string
+                    example: TaskFlow API is running
+
+  /api/v1/health/db:
+    get:
+      tags: [Health]
+      operationId: getDatabaseHealth
+      summary: Database health check
+      description: Executes a lightweight PostgreSQL connectivity check (`SELECT 1`).
+      security: []
+      responses:
+        "200":
+          description: Database is connected
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, message, database]
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  message:
+                    type: string
+                    example: Database is connected
+                  database:
+                    type: string
+                    enum: [connected]
+                    example: connected
+        "503":
+          description: Database is unavailable
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, message, database]
+                properties:
+                  success:
+                    type: boolean
+                    example: false
+                  message:
+                    type: string
+                    example: Database is unavailable
+                  database:
+                    type: string
+                    enum: [disconnected]
+                    example: disconnected
+
+  /api/v1/auth/register:
+    post:
+      tags: [Authentication]
+      operationId: registerUser
+      summary: Register a new user account
+      description: |
+        Creates a new user with an Argon2id-hashed password and an email verification token in a single transaction, then attempts to send the verification email.
+        If email delivery fails, the account is still created (`201`) with a fallback message. Rate limited (`10` req / `15` min per IP).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RegisterRequest"
+      responses:
+        "201":
+          description: Account created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, message, data]
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  message:
+                    type: string
+                    example: Account created successfully. A verification email has been sent.
+                  data:
+                    type: object
+                    required: [user]
+                    properties:
+                      user:
+                        $ref: "#/components/schemas/SafeUser"
+        "400":
+          $ref: "#/components/responses/BadRequestValidation"
+        "409":
+          $ref: "#/components/responses/ConflictEmailExists"
+        "429":
+          $ref: "#/components/responses/RateLimitExceeded"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/auth/login:
+    post:
+      tags: [Authentication]
+      operationId: loginUser
+      summary: Authenticate user and issue tokens
+      description: |
+        Validates credentials against the Argon2id hash and returns a JWT access token and an opaque refresh token in JSON.
+        Rate limited (`10` req / `15` min per IP).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: Login successful
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, message, data]
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  message:
+                    type: string
+                    example: Login successful
+                  data:
+                    $ref: "#/components/schemas/LoginData"
+        "400":
+          $ref: "#/components/responses/BadRequestValidation"
+        "401":
+          $ref: "#/components/responses/InvalidCredentials"
+        "429":
+          $ref: "#/components/responses/RateLimitExceeded"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/auth/refresh:
+    post:
+      tags: [Authentication]
+      operationId: refreshAccessToken
+      summary: Rotate refresh token and issue new access token
+      description: |
+        Atomically revokes the presented refresh token and issues a new `accessToken` and `refreshToken`.
+        Rate limited (`20` req / `15` min per IP, shared with `/logout`).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RefreshTokenRequest"
+      responses:
+        "200":
+          description: Token refreshed successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, message, data]
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  message:
+                    type: string
+                    example: Token refreshed successfully
+                  data:
+                    $ref: "#/components/schemas/AuthTokensData"
+        "400":
+          $ref: "#/components/responses/BadRequestValidation"
+        "401":
+          $ref: "#/components/responses/InvalidRefreshToken"
+        "429":
+          $ref: "#/components/responses/RateLimitExceeded"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/auth/logout:
+    post:
+      tags: [Authentication]
+      operationId: logoutUser
+      summary: Revoke a refresh session
+      description: |
+        Revokes the refresh session matching the supplied refresh token. Idempotent for unknown or already-revoked tokens.
+        Rate limited (`20` req / `15` min per IP, shared with `/refresh`).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RefreshTokenRequest"
+      responses:
+        "200":
+          description: Logged out successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageOnlySuccess"
+        "400":
+          $ref: "#/components/responses/BadRequestValidation"
+        "429":
+          $ref: "#/components/responses/RateLimitExceeded"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/auth/me:
+    get:
+      tags: [Authentication]
+      operationId: getCurrentUser
+      summary: Get current authenticated user profile
+      description: Returns the safe user profile derived from the verified Bearer JWT `sub` claim.
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Authenticated user profile
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  data:
+                    type: object
+                    required: [user]
+                    properties:
+                      user:
+                        $ref: "#/components/schemas/SafeUser"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/auth/verify-email:
+    get:
+      tags: [Email Verification]
+      operationId: renderVerifyEmailPage
+      summary: Render email verification confirmation page
+      description: |
+        Renders an HTML confirmation page with a button that submits `POST /api/v1/auth/verify-email`.
+        Does not mutate database state or consume the token on `GET` (anti-scanner protection).
+      security: []
+      parameters:
+        - name: token
+          in: query
+          required: true
+          description: Raw email verification token from the email link
+          schema:
+            type: string
+            minLength: 1
+            example: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+      responses:
+        "200":
+          description: HTML confirmation page
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store, no-cache, must-revalidate
+            Referrer-Policy:
+              schema:
+                type: string
+                example: no-referrer
+          content:
+            text/html:
+              schema:
+                type: string
+        "400":
+          $ref: "#/components/responses/BadRequestValidation"
+    post:
+      tags: [Email Verification]
+      operationId: verifyEmail
+      summary: Verify an account email address
+      description: |
+        Consumes a valid unused verification token atomically and sets `emailVerifiedAt`.
+        Rate limited (`20` req / `15` min per IP).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TokenRequest"
+      responses:
+        "200":
+          description: Email verified or already verified
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, message]
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  message:
+                    type: string
+                    example: Email verified successfully
+        "400":
+          description: Validation error or invalid/expired/used token
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: "#/components/schemas/ValidationErrorResponse"
+                  - $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          $ref: "#/components/responses/RateLimitExceeded"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/auth/resend-verification:
+    post:
+      tags: [Email Verification]
+      operationId: resendVerificationEmail
+      summary: Request a new email verification link
+      description: |
+        Anti-enumeration endpoint returning an identical `200` response for unknown, already-verified, in-cooldown, eligible, and SMTP-failure cases.
+        Enforces a `300`-second account cooldown (`EMAIL_VERIFICATION_RESEND_COOLDOWN_SECONDS`) and IP rate limiting (`5` req / `15` min).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EmailOnlyRequest"
+      responses:
+        "200":
+          description: Generic anti-enumeration acknowledgement
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, message]
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  message:
+                    type: string
+                    example: If an unverified account exists for this email, a verification email will be sent.
+        "400":
+          $ref: "#/components/responses/BadRequestValidation"
+        "429":
+          $ref: "#/components/responses/RateLimitExceeded"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/auth/forgot-password:
+    post:
+      tags: [Password Reset]
+      operationId: forgotPassword
+      summary: Request a password reset email
+      description: |
+        Anti-enumeration endpoint returning an identical `200` response regardless of account existence, verification status, or SMTP outcome.
+        Invalidates prior unused password reset tokens, persists a hashed replacement (`PASSWORD_RESET_TOKEN_TTL_MINUTES` = `30` min default), and sends a Flutter deep link (`PASSWORD_RESET_DEEP_LINK_BASE`).
+        Rate limited (`5` req / `15` min per IP).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EmailOnlyRequest"
+      responses:
+        "200":
+          description: Generic anti-enumeration acknowledgement
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, message]
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  message:
+                    type: string
+                    example: If an account exists for this email, a password reset email will be sent.
+        "400":
+          $ref: "#/components/responses/BadRequestValidation"
+        "429":
+          $ref: "#/components/responses/RateLimitExceeded"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/auth/reset-password:
+    post:
+      tags: [Password Reset]
+      operationId: resetPassword
+      summary: Reset password using a reset token
+      description: |
+        Atomically consumes the password reset token, updates the user's Argon2id password hash, and revokes all active refresh sessions.
+        Rate limited (`10` req / `15` min per IP).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResetPasswordRequest"
+      responses:
+        "200":
+          description: Password reset successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, message]
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  message:
+                    type: string
+                    example: Password has been reset successfully
+        "400":
+          description: Validation error or invalid/expired/used reset token
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: "#/components/schemas/ValidationErrorResponse"
+                  - $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          $ref: "#/components/responses/RateLimitExceeded"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/tasks:
+    post:
+      tags: [Tasks]
+      operationId: createTask
+      summary: Create a new task
+      description: Creates a task owned by the authenticated user.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateTaskRequest"
+      responses:
+        "201":
+          description: Task created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  data:
+                    type: object
+                    required: [task]
+                    properties:
+                      task:
+                        $ref: "#/components/schemas/Task"
+        "400":
+          $ref: "#/components/responses/BadRequestValidation"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+    get:
+      tags: [Tasks]
+      operationId: listTasks
+      summary: List tasks with search, filters, sorting, and pagination
+      description: |
+        Returns paginated tasks owned by the authenticated user. Unknown query parameters are rejected (`400`) via strict Zod validation.
+        `dueDateFilter` cannot be combined with `dueFrom` or `dueTo`, and `dueFrom` cannot be after `dueTo`.
+      security:
+        - BearerAuth: []
+      parameters:
+        - name: search
+          in: query
+          required: false
+          description: Case-insensitive substring search across title and description
+          schema:
+            type: string
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/TaskStatus"
+        - name: priority
+          in: query
+          required: false
+          schema:
+            $ref: "#/components/schemas/TaskPriority"
+        - name: page
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 1
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 10
+        - name: sortBy
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [createdAt, dueAt, title, priority]
+            default: createdAt
+        - name: sortOrder
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [asc, desc]
+            default: desc
+        - name: dueDateFilter
+          in: query
+          required: false
+          description: Preset UTC due-date filter (mutually exclusive with dueFrom/dueTo)
+          schema:
+            type: string
+            enum: [overdue, upcoming, today]
+        - name: dueFrom
+          in: query
+          required: false
+          description: Inclusive lower bound ISO 8601 datetime for `dueAt`
+          schema:
+            type: string
+            format: date-time
+        - name: dueTo
+          in: query
+          required: false
+          description: Inclusive upper bound ISO 8601 datetime for `dueAt`
+          schema:
+            type: string
+            format: date-time
+      responses:
+        "200":
+          description: Paginated task list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  data:
+                    $ref: "#/components/schemas/TaskListData"
+        "400":
+          $ref: "#/components/responses/BadRequestValidation"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/tasks/stats:
+    get:
+      tags: [Dashboard]
+      operationId: getTaskStats
+      summary: Get dashboard task statistics
+      description: Returns aggregated task counts and completion percentage for the authenticated user.
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Dashboard task statistics
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  data:
+                    $ref: "#/components/schemas/DashboardStats"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /api/v1/tasks/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Task UUID
+        schema:
+          type: string
+          format: uuid
+          example: 550e8400-e29b-41d4-a716-446655440000
+    get:
+      tags: [Tasks]
+      operationId: getTaskById
+      summary: Get a single task by ID
+      description: Returns a task owned by the authenticated user. Returns `404` if not found or owned by another user.
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Task details
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  data:
+                    type: object
+                    required: [task]
+                    properties:
+                      task:
+                        $ref: "#/components/schemas/Task"
+        "400":
+          $ref: "#/components/responses/BadRequestValidation"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundTask"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+    patch:
+      tags: [Tasks]
+      operationId: updateTask
+      summary: Update a task
+      description: |
+        Partially updates a task owned by the authenticated user (at least one field required).
+        Transitioning `status` to `COMPLETED` populates `completedAt`; transitioning away from `COMPLETED` clears `completedAt`.
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateTaskRequest"
+      responses:
+        "200":
+          description: Updated task
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  data:
+                    type: object
+                    required: [task]
+                    properties:
+                      task:
+                        $ref: "#/components/schemas/Task"
+        "400":
+          $ref: "#/components/responses/BadRequestValidation"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundTask"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+    delete:
+      tags: [Tasks]
+      operationId: deleteTask
+      summary: Delete a task
+      description: Permanently deletes a task owned by the authenticated user.
+      security:
+        - BearerAuth: []
+      responses:
+        "200":
+          description: Task deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, message]
+                properties:
+                  success:
+                    type: boolean
+                    example: true
+                  message:
+                    type: string
+                    example: Task deleted successfully
+        "400":
+          $ref: "#/components/responses/BadRequestValidation"
+        "401":
+          $ref: "#/components/responses/UnauthorizedError"
+        "404":
+          $ref: "#/components/responses/NotFoundTask"
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: JWT access token issued by `/api/v1/auth/login` or `/api/v1/auth/refresh`.
+
+  schemas:
+    SafeUser:
+      type: object
+      required: [id, name, email, emailVerifiedAt, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: 11111111-2222-4333-8444-555555555555
+        name:
+          type: string
+          example: Alex Rivera
+        email:
+          type: string
+          format: email
+          example: alex.rivera@example.com
+        emailVerifiedAt:
+          type: [string, "null"]
+          format: date-time
+          example: null
+        createdAt:
+          type: string
+          format: date-time
+          example: "2026-11-26T10:00:00.000Z"
+
+    AuthTokensData:
+      type: object
+      required: [accessToken, refreshToken, tokenType, expiresIn]
+      properties:
+        accessToken:
+          type: string
+          example: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.synthetic-payload.synthetic-signature
+        refreshToken:
+          type: string
+          example: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+        tokenType:
+          type: string
+          enum: [Bearer]
+          example: Bearer
+        expiresIn:
+          type: integer
+          description: Access token TTL in seconds
+          example: 900
+
+    LoginData:
+      allOf:
+        - $ref: "#/components/schemas/AuthTokensData"
+        - type: object
+          required: [user]
+          properties:
+            user:
+              $ref: "#/components/schemas/SafeUser"
+
+    RegisterRequest:
+      type: object
+      required: [name, email, password]
+      properties:
+        name:
+          type: string
+          minLength: 2
+          maxLength: 80
+          example: Alex Rivera
+        email:
+          type: string
+          format: email
+          maxLength: 254
+          example: alex.rivera@example.com
+        password:
+          type: string
+          minLength: 8
+          maxLength: 128
+          example: StrongPass123!
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+          example: alex.rivera@example.com
+        password:
+          type: string
+          minLength: 8
+          maxLength: 128
+          example: StrongPass123!
+
+    RefreshTokenRequest:
+      type: object
+      required: [refreshToken]
+      properties:
+        refreshToken:
+          type: string
+          minLength: 1
+          example: fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
+
+    TokenRequest:
+      type: object
+      required: [token]
+      properties:
+        token:
+          type: string
+          minLength: 1
+          example: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+    EmailOnlyRequest:
+      type: object
+      required: [email]
+      properties:
+        email:
+          type: string
+          format: email
+          maxLength: 254
+          example: alex.rivera@example.com
+
+    ResetPasswordRequest:
+      type: object
+      required: [token, newPassword]
+      properties:
+        token:
+          type: string
+          minLength: 1
+          example: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+        newPassword:
+          type: string
+          minLength: 8
+          maxLength: 128
+          example: NewStrongPass456!
+
+    TaskStatus:
+      type: string
+      enum: [TODO, IN_PROGRESS, COMPLETED]
+      example: TODO
+
+    TaskPriority:
+      type: string
+      enum: [LOW, MEDIUM, HIGH]
+      example: MEDIUM
+
+    Task:
+      type: object
+      required: [id, title, description, status, priority, dueAt, completedAt, createdAt, updatedAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: 550e8400-e29b-41d4-a716-446655440000
+        title:
+          type: string
+          maxLength: 160
+          example: Prepare sprint review
+        description:
+          type: [string, "null"]
+          maxLength: 5000
+          example: Finalize API documentation and demo slides
+        status:
+          $ref: "#/components/schemas/TaskStatus"
+        priority:
+          $ref: "#/components/schemas/TaskPriority"
+        dueAt:
+          type: [string, "null"]
+          format: date-time
+          example: "2026-12-01T17:00:00.000Z"
+        completedAt:
+          type: [string, "null"]
+          format: date-time
+          example: null
+        createdAt:
+          type: string
+          format: date-time
+          example: "2026-11-26T10:00:00.000Z"
+        updatedAt:
+          type: string
+          format: date-time
+          example: "2026-11-26T10:00:00.000Z"
+
+    CreateTaskRequest:
+      type: object
+      required: [title]
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 160
+          example: Prepare sprint review
+        description:
+          type: [string, "null"]
+          maxLength: 5000
+          example: Finalize API documentation and demo slides
+        status:
+          $ref: "#/components/schemas/TaskStatus"
+        priority:
+          $ref: "#/components/schemas/TaskPriority"
+        dueAt:
+          type: [string, "null"]
+          format: date-time
+          example: "2026-12-01T17:00:00.000Z"
+
+    UpdateTaskRequest:
+      type: object
+      minProperties: 1
+      properties:
+        title:
+          type: string
+          minLength: 1
+          maxLength: 160
+          example: Updated task title
+        description:
+          type: [string, "null"]
+          maxLength: 5000
+          example: Updated task notes
+        status:
+          $ref: "#/components/schemas/TaskStatus"
+        priority:
+          $ref: "#/components/schemas/TaskPriority"
+        dueAt:
+          type: [string, "null"]
+          format: date-time
+          example: "2026-12-02T12:00:00.000Z"
+
+    PaginationMeta:
+      type: object
+      required: [total, page, limit, totalPages, hasNextPage, hasPreviousPage]
+      properties:
+        total:
+          type: integer
+          example: 24
+        page:
+          type: integer
+          example: 1
+        limit:
+          type: integer
+          example: 10
+        totalPages:
+          type: integer
+          example: 3
+        hasNextPage:
+          type: boolean
+          example: true
+        hasPreviousPage:
+          type: boolean
+          example: false
+
+    TaskListData:
+      allOf:
+        - $ref: "#/components/schemas/PaginationMeta"
+        - type: object
+          required: [tasks, pagination]
+          properties:
+            tasks:
+              type: array
+              items:
+                $ref: "#/components/schemas/Task"
+            pagination:
+              $ref: "#/components/schemas/PaginationMeta"
+
+    DashboardStats:
+      type: object
+      required: [totalTasks, completedTasks, pendingTasks, inProgressTasks, overdueTasks, completionPercentage]
+      properties:
+        totalTasks:
+          type: integer
+          example: 12
+        completedTasks:
+          type: integer
+          example: 6
+        pendingTasks:
+          type: integer
+          example: 4
+        inProgressTasks:
+          type: integer
+          example: 2
+        overdueTasks:
+          type: integer
+          example: 1
+        completionPercentage:
+          type: number
+          example: 50
+
+    MessageOnlySuccess:
+      type: object
+      required: [success, message]
+      properties:
+        success:
+          type: boolean
+          example: true
+        message:
+          type: string
+          example: Logged out successfully
+
+    ErrorResponse:
+      type: object
+      required: [success, message]
+      properties:
+        success:
+          type: boolean
+          example: false
+        message:
+          type: string
+          example: An unexpected error occurred
+
+    ValidationErrorItem:
+      type: object
+      required: [field, message]
+      properties:
+        field:
+          type: string
+          example: email
+        message:
+          type: string
+          example: Invalid email format
+
+    ValidationErrorResponse:
+      type: object
+      required: [success, message, errors]
+      properties:
+        success:
+          type: boolean
+          example: false
+        message:
+          type: string
+          example: Invalid input
+        errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/ValidationErrorItem"
+
+  responses:
+    BadRequestValidation:
+      description: Validation failed
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ValidationErrorResponse"
+    UnauthorizedError:
+      description: Missing, malformed, invalid, or expired Bearer access token
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            success: false
+            message: Invalid or expired token
+    InvalidCredentials:
+      description: Invalid email or password
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            success: false
+            message: Invalid email or password
+    InvalidRefreshToken:
+      description: Invalid, expired, or revoked refresh token
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            success: false
+            message: Invalid or expired refresh token
+    ConflictEmailExists:
+      description: Email is already registered
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            success: false
+            message: Email is already registered
+    NotFoundTask:
+      description: Task not found (or owned by another user)
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            success: false
+            message: Task not found
+    RateLimitExceeded:
+      description: Too many requests from this IP address
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            success: false
+            message: Too many requests. Please try again later.
+    InternalServerError:
+      description: Internal server error
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            success: false
+            message: Internal server error

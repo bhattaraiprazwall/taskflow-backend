@@ -29,8 +29,9 @@ model User {
   name                    String                   @db.VarChar(80)
   email                   String                   @unique @db.VarChar(254)
   passwordHash            String
-  emailVerifiedAt         DateTime?                @db.Timestamptz(3)
-  createdAt               DateTime                 @default(now()) @db.Timestamptz(3)
+  emailVerifiedAt             DateTime?                @db.Timestamptz(3)
+  emailVerificationLastSentAt DateTime?                @db.Timestamptz(3)
+  createdAt                   DateTime                 @default(now()) @db.Timestamptz(3)
   updatedAt               DateTime                 @updatedAt @db.Timestamptz(3)
   tasks                   Task[]
   refreshSessions         RefreshSession[]

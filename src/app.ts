@@ -6,21 +6,51 @@ import { authRoutes } from "./modules/auth/auth.routes.js";
 import { taskRoutes } from "./modules/tasks/task.routes.js";
 import { notFoundHandler } from "./middleware/not-found.js";
 import { errorHandler } from "./middleware/error-handler.js";
+import { env } from "./config/env.js";
 
-const app = express();
+export function createCorsOptions(corsAllowedOrigins?: string): cors.CorsOptions {
+  const allowedOrigins = (corsAllowedOrigins ?? "")
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter(Boolean);
 
-// Security and utility middleware
-app.use(helmet());
-app.use(cors());
-app.use(express.json({ limit: "10kb" }));
+  return {
+    origin: (origin, callback) => {
+      // Allow non-browser clients without an Origin header (e.g. Flutter mobile app, curl).
+      if (!origin) {
+        callback(null, true);
+        return;
+      }
+      // Strictly match configured origins; never fall back to wildcard `*`.
+      callback(null, allowedOrigins.includes(origin));
+    },
+  };
+}
 
-// API Routes
-app.use("/api/v1/health", healthRoutes);
-app.use("/api/v1/auth", authRoutes);
-app.use("/api/v1/tasks", taskRoutes);
+export function createApp(corsAllowedOrigins: string | undefined = env.CORS_ALLOWED_ORIGINS) {
+  const instance = express();
 
-// Centralized 404 and error handling
-app.use(notFoundHandler);
-app.use(errorHandler);
+  // Proxy trust configuration (derived from TRUST_PROXY env, defaulting to `false`):
+  // Never allows `true` so spoofed `X-Forwarded-For` headers cannot bypass IP rate limiting.
+  instance.set("trust proxy", env.TRUST_PROXY);
+
+  // Security and utility middleware
+  instance.use(helmet());
+  instance.use(cors(createCorsOptions(corsAllowedOrigins)));
+  instance.use(express.json({ limit: "10kb" }));
+
+  // API Routes
+  instance.use("/api/v1/health", healthRoutes);
+  instance.use("/api/v1/auth", authRoutes);
+  instance.use("/api/v1/tasks", taskRoutes);
+
+  // Centralized 404 and error handling
+  instance.use(notFoundHandler);
+  instance.use(errorHandler);
+
+  return instance;
+}
+
+const app = createApp();
 
 export { app };

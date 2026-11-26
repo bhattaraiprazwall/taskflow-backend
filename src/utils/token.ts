@@ -16,10 +16,30 @@ export function generateAccessToken(userId: string): string {
   );
 }
 
-export function generateRefreshToken(): { rawToken: string; tokenHash: string } {
+export interface GeneratedToken {
+  rawToken: string;
+  tokenHash: string;
+}
+
+/**
+ * Generates a 256-bit cryptographically random opaque token and its SHA-256 hash.
+ */
+function generateOpaqueToken(): GeneratedToken {
   const rawToken = crypto.randomBytes(32).toString("hex");
   const tokenHash = hashToken(rawToken);
   return { rawToken, tokenHash };
+}
+
+export function generateRefreshToken(): GeneratedToken {
+  return generateOpaqueToken();
+}
+
+export function generateEmailVerificationToken(): GeneratedToken {
+  return generateOpaqueToken();
+}
+
+export function generatePasswordResetToken(): GeneratedToken {
+  return generateOpaqueToken();
 }
 
 export function hashToken(token: string): string {
@@ -33,6 +53,9 @@ export interface AccessTokenPayload {
   aud?: string;
 }
 
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export function verifyAccessToken(token: string): AccessTokenPayload {
   const decoded = jwt.verify(token, env.ACCESS_TOKEN_SECRET, {
     algorithms: ["HS256"],
@@ -40,7 +63,12 @@ export function verifyAccessToken(token: string): AccessTokenPayload {
     audience: "taskflow-app",
   });
 
-  if (typeof decoded === "string" || decoded.type !== "access" || !decoded.sub) {
+  if (
+    typeof decoded === "string" ||
+    decoded.type !== "access" ||
+    !decoded.sub ||
+    !UUID_REGEX.test(decoded.sub)
+  ) {
     throw new Error("Invalid token claims");
   }
 
